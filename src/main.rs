@@ -10,6 +10,7 @@ mod agent;
 mod audit;
 mod llm;
 mod executor;
+mod organelle;
 
 use memory::MemoryEngine;
 use ablation::AblationRunner;
