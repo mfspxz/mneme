@@ -766,14 +766,14 @@ mod tests {
                 "task": "t", "receipts": ["ok"], "observations": {}
             }))
             .expect("evaluate");
-        assert_eq!(ev.get("task_completed").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(ev.output.get("task_completed").and_then(|v| v.as_bool()), Some(true));
 
         let rp = host
             .call(&ctx, "mn", "reflect_prompt", serde_json::json!({
                 "task": "t", "previous_attempt": "a", "feedback": "f"
             }))
             .expect("reflect_prompt");
-        assert!(rp.get("prompt").and_then(|v| v.as_str()).unwrap().contains("Root cause"));
+        assert!(rp.output.get("prompt").and_then(|v| v.as_str()).unwrap().contains("Root cause"));
 
         let pk = host
             .call(&ctx, "mn", "pack", serde_json::json!({
@@ -781,7 +781,7 @@ mod tests {
                 "max_chars": 100
             }))
             .expect("pack");
-        assert!(pk.get("packed").and_then(|v| v.as_str()).unwrap().contains("abc"));
+        assert!(pk.output.get("packed").and_then(|v| v.as_str()).unwrap().contains("abc"));
 
         let sc = host
             .call(&ctx, "mn", "hybrid_score", serde_json::json!({
@@ -790,7 +790,7 @@ mod tests {
                 "days_since_access": 0.0
             }))
             .expect("hybrid_score");
-        let s = sc.get("score").and_then(|v| v.as_f64()).unwrap();
+        let s = sc.output.get("score").and_then(|v| v.as_f64()).unwrap();
         assert!(s > 0.9 && s <= 1.0, "identical content must score high, got {s}");
 
         let im = host
@@ -798,7 +798,7 @@ mod tests {
                 "access_count": 10, "reinforcement_count": 5, "days_since_created": 1.0
             }))
             .expect("importance");
-        assert!(im.get("importance").and_then(|v| v.as_f64()).unwrap() > 0.5);
+        assert!(im.output.get("importance").and_then(|v| v.as_f64()).unwrap() > 0.5);
 
         assert!(host.call(&ctx, "mn", "nope", serde_json::json!({})).is_err());
     }
@@ -813,8 +813,8 @@ mod tests {
                 "language": "bash", "code": "echo organelle"
             }))
             .expect("execute");
-        assert_eq!(out.get("stdout").and_then(|v| v.as_str()).unwrap().trim(), "organelle");
-        assert_eq!(out.get("exit_code").and_then(|v| v.as_i64()), Some(0));
+        assert_eq!(out.output.get("stdout").and_then(|v| v.as_str()).unwrap().trim(), "organelle");
+        assert_eq!(out.output.get("exit_code").and_then(|v| v.as_i64()), Some(0));
     }
 
     #[test]
