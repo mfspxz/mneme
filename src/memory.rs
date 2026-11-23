@@ -116,6 +116,7 @@ impl MemoryEngine {
             DEFINE FIELD created_at ON memory_blocks TYPE datetime DEFAULT time::now();
             DEFINE FIELD decay_at ON memory_blocks TYPE option<datetime>;
             DEFINE FIELD parent_id ON memory_blocks TYPE option<string>;
+            DEFINE FIELD embedding ON memory_blocks TYPE array<float>;
             DEFINE INDEX idx_mem_kind_label ON memory_blocks FIELDS kind, label;
             DEFINE INDEX idx_mem_decay ON memory_blocks FIELDS decay_at;
 
@@ -142,6 +143,7 @@ impl MemoryEngine {
             DEFINE FIELD skill_produced ON episodes TYPE option<string>;
             DEFINE FIELD reinforcement_count ON episodes TYPE int DEFAULT 0;
             DEFINE FIELD decay_factor ON episodes TYPE float DEFAULT 1.0;
+            DEFINE FIELD embedding ON episodes TYPE array<float>;
             DEFINE INDEX idx_ep_ts ON episodes FIELDS timestamp;
 
             DEFINE TABLE curriculum;
@@ -163,12 +165,13 @@ impl MemoryEngine {
         let id = Uuid::new_v4().to_string();
         let tid = format!("memory_blocks:⟨{}⟩", id);
         let ttl = (importance * 86400.0 * 30.0) as i64;
+        let emb = serde_json::to_string(&crate::embed::embed(content)).unwrap_or_default();
         self.db.query(format!(
             "CREATE {tid} SET kind = '{k}', label = '{l}', content = '{c}', \
              importance = {imp}, access_count = 0, last_accessed = time::now(), \
-             created_at = time::now(), decay_at = time::now() + {ttl}s;",
+             created_at = time::now(), decay_at = time::now() + {ttl}s, embedding = {e};",
             tid = tid, k = kind, l = label, c = content.replace('\'', "\\'"),
-            imp = importance, ttl = ttl
+            imp = importance, ttl = ttl, e = emb
         )).await?;
         Ok(id)
     }
@@ -351,24 +354,102 @@ impl MemoryEngine {
         let tid = format!("episodes:⟨{}⟩", id);
         let oc = serde_json::to_string(outcome).unwrap_or_default();
         let ll = serde_json::to_string(&lessons).unwrap_or_default();
+        let emb_text = format!("{} {} {}", task, action, lessons.join(" "));
+        let emb = serde_json::to_string(&crate::embed::embed(&emb_text)).unwrap_or_default();
         self.db.query(format!(
             "CREATE {tid} SET timestamp = time::now(), task = '{t}', action = '{a}', \
              outcome = {o}, self_critique = '{sc}', lessons = {ls}, \
-             reinforcement_count = 0, decay_factor = 1.0;",
+             reinforcement_count = 0, decay_factor = 1.0, embedding = {e};",
             tid = tid, t = task.replace('\'', "\\'"), a = action.replace('\'', "\\'"),
-            o = oc, sc = critique.replace('\'', "\\'"), ls = ll
+            o = oc, sc = critique.replace('\'', "\\'"), ls = ll, e = emb
         )).await?;
         Ok(id)
     }
 
-    /// Reflexion recall: episodes matching task substring
-    pub async fn recall_episodes(&self, task_hint: &str, limit: usize) -> surrealdb::Result<Vec<Episode>> {
-        let mut result = self.db.query(format!(
-            "SELECT * FROM episodes WHERE task CONTAINS '{t}' ORDER BY timestamp DESC LIMIT {l};",
-            t = task_hint, l = limit
-        )).await?;
+    /// Reflexion recall — HYBRID (Mem0-style, audit.rs HybridRetrieval):
+    /// 0.5 cosine over embeddings + 0.3 Jaccard keyword + 0.2 recency,
+    /// scored in Rust over the full episode set (same full-scan shape as
+    /// retrieve_skills_similar). Replaces the old substring-only recall:
+    /// a candidate must clear a relevance gate (shared query token OR
+    /// cosine >= 0.1) so the recency term alone cannot surface noise.
+    /// Episodes written before embeddings existed get one computed on
+    /// the fly from their task+action text.
+    pub async fn recall_episodes_scored(&self, query: &str, limit: usize) -> surrealdb::Result<Vec<(Episode, f32)>> {
+        let mut result = self.db.query("SELECT * FROM episodes;").await?;
         let raw: Vec<serde_json::Value> = result.take(0)?;
-        Ok(raw.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect())
+        let query_emb = crate::embed::embed(query);
+        let query_tokens: std::collections::HashSet<String> =
+            query.to_lowercase().split(|c: char| !c.is_alphanumeric())
+                .filter(|s| !s.is_empty()).map(String::from).collect();
+        let now = Utc::now();
+
+        let mut scored: Vec<(Episode, f32)> = Vec::new();
+        for v in &raw {
+            let ep: Episode = match serde_json::from_value(v.clone()) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            let content = format!("{} {}", ep.task, ep.action);
+            let ep_emb = extract_embedding(v).unwrap_or_else(|| crate::embed::embed(&content));
+            let cosine = Self::cosine_sim(&query_emb, &ep_emb);
+            let content_tokens: std::collections::HashSet<String> =
+                content.to_lowercase().split(|c: char| !c.is_alphanumeric())
+                    .filter(|s| !s.is_empty()).map(String::from).collect();
+            let shares_token = !query_tokens.is_disjoint(&content_tokens);
+            if !shares_token && cosine < 0.1 {
+                continue; // relevance gate: recency alone is not relevance
+            }
+            let days = (now - ep.timestamp).num_seconds() as f32 / 86400.0;
+            let score = crate::audit::HybridRetrieval::score(
+                query, &content, &query_emb, &ep_emb, days.max(0.0),
+            );
+            scored.push((ep, score));
+        }
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        scored.truncate(limit);
+        Ok(scored)
+    }
+
+    /// Reflexion recall: top episodes by hybrid score (see scored variant).
+    pub async fn recall_episodes(&self, task_hint: &str, limit: usize) -> surrealdb::Result<Vec<Episode>> {
+        Ok(self.recall_episodes_scored(task_hint, limit).await?
+            .into_iter().map(|(ep, _)| ep).collect())
+    }
+
+    /// Hybrid search over memory blocks (same scoring as episode recall).
+    pub async fn search_blocks_scored(&self, query: &str, limit: usize) -> surrealdb::Result<Vec<(MemoryBlock, f32)>> {
+        let mut result = self.db.query("SELECT * FROM memory_blocks;").await?;
+        let raw: Vec<serde_json::Value> = result.take(0)?;
+        let query_emb = crate::embed::embed(query);
+        let query_tokens: std::collections::HashSet<String> =
+            query.to_lowercase().split(|c: char| !c.is_alphanumeric())
+                .filter(|s| !s.is_empty()).map(String::from).collect();
+        let now = Utc::now();
+
+        let mut scored: Vec<(MemoryBlock, f32)> = Vec::new();
+        for v in &raw {
+            let block: MemoryBlock = match serde_json::from_value(v.clone()) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            let block_emb = extract_embedding(v)
+                .unwrap_or_else(|| crate::embed::embed(&block.content));
+            let cosine = Self::cosine_sim(&query_emb, &block_emb);
+            let content_tokens: std::collections::HashSet<String> =
+                block.content.to_lowercase().split(|c: char| !c.is_alphanumeric())
+                    .filter(|s| !s.is_empty()).map(String::from).collect();
+            if query_tokens.is_disjoint(&content_tokens) && cosine < 0.1 {
+                continue;
+            }
+            let days = (now - block.last_accessed).num_seconds() as f32 / 86400.0;
+            let score = crate::audit::HybridRetrieval::score(
+                query, &block.content, &query_emb, &block_emb, days.max(0.0),
+            );
+            scored.push((block, score));
+        }
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        scored.truncate(limit);
+        Ok(scored)
     }
 
     pub async fn all_episodes(&self, limit: usize) -> surrealdb::Result<Vec<Episode>> {
@@ -438,4 +519,23 @@ impl MemoryEngine {
 
         Ok((total, completed))
     }
+
+    /// Row counts for all four tables: (blocks, skills, episodes, goals).
+    pub async fn counts(&self) -> surrealdb::Result<(usize, usize, usize, usize)> {
+        let mut out = Vec::new();
+        for table in ["memory_blocks", "skills", "episodes", "curriculum"] {
+            let mut r = self.db.query(format!("SELECT count() FROM {table} GROUP ALL;")).await?;
+            let v: Vec<serde_json::Value> = r.take(0)?;
+            out.push(v.first().and_then(|c| c.get("count").and_then(|n| n.as_u64())).unwrap_or(0) as usize);
+        }
+        Ok((out[0], out[1], out[2], out[3]))
+    }
+}
+
+/// Pull an embedding array out of a raw SurrealDB JSON row.
+/// Returns None when the field is absent/empty (pre-embedding rows).
+fn extract_embedding(v: &serde_json::Value) -> Option<Vec<f32>> {
+    let arr = v.get("embedding")?.as_array()?;
+    let emb: Vec<f32> = arr.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
+    if emb.is_empty() { None } else { Some(emb) }
 }

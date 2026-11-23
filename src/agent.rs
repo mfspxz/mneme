@@ -46,8 +46,11 @@ impl Agent {
         }).collect();
 
         // 3. PLAN — Voyager: retrieve relevant skills, check curriculum
+        // Query vector is the task's real embedding (embed.rs) — this was
+        // a hardcoded [0.1; 16] constant, which made "similarity" retrieval
+        // return the same ranking for every task.
         let next_goal = self.memory.next_goal().await.unwrap_or(None);
-        let skills = self.memory.retrieve_skills_similar(&[0.1; 16], 5).await.unwrap_or_default();
+        let skills = self.memory.retrieve_skills_similar(&crate::embed::embed(task), 5).await.unwrap_or_default();
         let skill_names: Vec<String> = skills.iter().map(|(s, _)| s.name.clone()).collect();
 
         // 4. EXECUTE — call Bonsai with full context
