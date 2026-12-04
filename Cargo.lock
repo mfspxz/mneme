@@ -2082,6 +2082,8 @@ name = "mneme"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "organelle-host",
+ "organelle-manifest",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -2334,6 +2336,28 @@ dependencies = [
  "libc",
  "pkg-config",
  "vcpkg",
+]
+
+[[package]]
+name = "organelle-host"
+version = "1.0.0"
+dependencies = [
+ "hex",
+ "hmac",
+ "organelle-manifest",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "organelle-manifest"
+version = "1.0.0"
+dependencies = [
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
